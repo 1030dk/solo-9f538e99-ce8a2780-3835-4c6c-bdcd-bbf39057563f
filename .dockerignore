@@ -1,0 +1,11 @@
+.git/
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+drill.db*
+.pytest_cache/

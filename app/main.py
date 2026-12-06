@@ -253,6 +253,15 @@ def root():
 
 
 # ----- writes ---------------------------------------------------------------
+# Receipt columns returned by the write API; the 512 B `data` payload is
+# intentionally never selected for list/query paths (keeps large backlogs
+# memory-bounded; payloads are only read by the merge path via the
+# last-write-per-LBA query).
+WRITE_COLUMNS = (
+    "id, lba, block_no, offset_bytes, status, accepted_round, applied_round"
+)
+
+
 @app.post("/writes", status_code=201, tags=["writes"])
 def accept_write(req: WriteRequest):
     """Accept one logical-sector write; returns its write number (id)."""
@@ -267,7 +276,9 @@ def accept_write(req: WriteRequest):
             (req.lba, block_no, offset, req.payload(), rnd),
         )
         wid = cur.lastrowid
-        row = conn.execute("SELECT * FROM writes WHERE id=?", (wid,)).fetchone()
+        row = conn.execute(
+            f"SELECT {WRITE_COLUMNS} FROM writes WHERE id=?", (wid,)
+        ).fetchone()
     return _write_dict(row)
 
 
@@ -275,11 +286,15 @@ def accept_write(req: WriteRequest):
 def list_writes(status: Optional[str] = None):
     if status not in (None, "pending", "applied"):
         raise HTTPException(400, "status filter must be 'pending' or 'applied'")
+    # Select receipt columns only: the 512 B payloads are never returned by
+    # the write API and must not be materialized for a large backlog.
     with db() as conn:
         if status:
-            rows = conn.execute("SELECT * FROM writes WHERE status=? ORDER BY id", (status,)).fetchall()
+            rows = conn.execute(
+                f"SELECT {WRITE_COLUMNS} FROM writes WHERE status=? ORDER BY id", (status,)
+            ).fetchall()
         else:
-            rows = conn.execute("SELECT * FROM writes ORDER BY id").fetchall()
+            rows = conn.execute(f"SELECT {WRITE_COLUMNS} FROM writes ORDER BY id").fetchall()
     return [_write_dict(r) for r in rows]
 
 
@@ -287,7 +302,9 @@ def list_writes(status: Optional[str] = None):
 def get_write(write_id: int):
     """Look up a write by number, including the round it completed in."""
     with db() as conn:
-        row = conn.execute("SELECT * FROM writes WHERE id=?", (write_id,)).fetchone()
+        row = conn.execute(
+            f"SELECT {WRITE_COLUMNS} FROM writes WHERE id=?", (write_id,)
+        ).fetchone()
     if row is None:
         raise HTTPException(404, f"write {write_id} not found")
     return _write_dict(row)
@@ -336,42 +353,90 @@ def advance_round(req: Optional[AdvanceRequest] = None):
 
             if block_no is not None:
                 attempts = 1
-                pending = conn.execute(
-                    "SELECT id, offset_bytes, data FROM writes "
-                    "WHERE status='pending' AND block_no=? ORDER BY id",
-                    (block_no,),
-                ).fetchall()
                 if req.fail:
-                    success = 0  # injected failure: image untouched, requests stay pending
+                    # Inject a physical-write failure: record exactly one
+                    # failed attempt, but never load the backlog payloads.
+                    # The block image and every request stay untouched so a
+                    # later round (possibly after a restart on the same
+                    # volume) can retry the whole block.
+                    success = 0  # injected failure
                 else:
+                    # Bounded-memory merge. A 4 KiB block holds only
+                    # SECTORS_PER_BLOCK=8 logical sectors and every write
+                    # carries one full 512 B sector, so the merged image
+                    # depends only on the LAST accepted write per LBA; all
+                    # earlier writes to the same sector are overwritten in
+                    # the image but still count as completed receipts.
+                    # Loading every pending 512 B blob (the old fetchall)
+                    # blew the 128 MiB address-space cap with a 180k
+                    # same-sector backlog (MemoryError -> HTTP 500).
                     image = bytearray(_persisted_block(conn, block_no))
-                    for w in pending:  # acceptance order; later writes to same LBA win
-                        image[w["offset_bytes"]: w["offset_bytes"] + SECTOR_SIZE] = w["data"]
+                    final_rows = conn.execute(
+                        "SELECT w.offset_bytes AS off, w.data AS data "
+                        "FROM writes AS w "
+                        "JOIN ( "
+                        "    SELECT lba, MAX(id) AS max_id "
+                        "    FROM writes "
+                        "    WHERE status='pending' AND block_no=? "
+                        "    GROUP BY lba "
+                        ") AS last ON w.id = last.max_id "
+                        "ORDER BY last.max_id",
+                        (block_no,),
+                    ).fetchall()
+                    for w in final_rows:  # distinct LBAs; last acceptance wins
+                        off = w["off"]
+                        image[off: off + SECTOR_SIZE] = bytes(w["data"])
                     conn.execute(
                         "INSERT OR REPLACE INTO blocks(block_no, data) VALUES (?,?)",
                         (block_no, bytes(image)),
                     )
+
                     rnd_for_apply = _current_round(conn) + 1
-                    for w in pending:
-                        conn.execute(
-                            "UPDATE writes SET status='applied', applied_round=? WHERE id=?",
-                            (rnd_for_apply, w["id"]),
+                    # All pending requests of this block complete in this
+                    # one round — including requests whose sector content
+                    # was superseded by a later acceptance to the same LBA.
+                    conn.execute(
+                        "UPDATE writes SET status='applied', applied_round=? "
+                        "WHERE status='pending' AND block_no=?",
+                        (rnd_for_apply, block_no),
+                    )
+                    # All applied write numbers in acceptance order, IDs
+                    # only (no payloads): O(backlog) integers, not O(backlog)
+                    # sector blobs — safe at 180k+ under a 128 MiB cap.
+                    applied_ids = [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT id FROM writes "
+                            "WHERE status='applied' AND applied_round=? AND block_no=? "
+                            "ORDER BY id",
+                            (rnd_for_apply, block_no),
                         )
-                        applied_ids.append(w["id"])
+                    ]
                     success = 1
 
         rnd = _current_round(conn) + 1
         conn.execute("UPDATE meta SET value=? WHERE key='current_round'", (str(rnd),))
+        applied_json = json.dumps(applied_ids)
         conn.execute(
             "INSERT INTO rounds(round_no, physical_write_attempts, block_no, fail_injected, success, applied_write_ids)"
             " VALUES (?,?,?,?,?,?)",
-            (rnd, attempts, block_no, int(req.fail), success, json.dumps(applied_ids)),
+            (rnd, attempts, block_no, int(req.fail), success, applied_json),
         )
-        row = conn.execute("SELECT * FROM rounds WHERE round_no=?", (rnd,)).fetchone()
         pending_after = conn.execute("SELECT COUNT(*) AS c FROM writes WHERE status='pending'").fetchone()["c"]
-    out = _round_dict(row)
-    out["pending_writes_after"] = pending_after
-    return out
+        # The transaction commits as the `db()` context exits. Build the reply
+        # from the in-memory receipt list instead of re-reading and parsing the
+        # journal JSON: for a 180k-id round that avoids a second full integer
+        # list plus the stored text while the response is serialized.
+        del applied_json
+    return {
+        "round_no": rnd,
+        "physical_write_attempts": attempts,
+        "block_no": block_no,
+        "fail_injected": bool(req.fail),
+        "success": None if success is None else bool(success),
+        "applied_write_ids": applied_ids,
+        "pending_writes_after": pending_after,
+    }
 
 
 @app.get("/rounds", tags=["rounds"])
